@@ -9,25 +9,33 @@ public class FoodItem
     public string Category { get; set; } = Categories.Other;
     public DateOnly ExpiryDate { get; set; }
     public DateOnly AddedOn { get; set; }
+    // The user who added the item. Each user only sees their own items.
+    // Null for items added before items had owners; those are shown to nobody.
+    public int? UserId { get; set; }
 }
 
-// The fixed list of food categories. The UI loads this list from GET /api/categories.
+// A food category (one row in the dbo.FridgeTracker_Categories table).
+// The UI loads the list from GET /api/categories.
+public class Category
+{
+    public int Id { get; set; }
+    public string Name { get; set; } = "";
+}
+
 public static class Categories
 {
     public const string Other = "Other";
-
-    public static readonly string[] All =
-        ["Dairy", "Vegetables", "Fruit", "Meat & Fish", "Bakery", "Drinks", "Leftovers", Other];
+    public const int MaxNameLength = 50;
 
     // Returns the category as spelled in the list (ignoring case), or null if it is not in the list.
-    public static string? Match(string? value) =>
-        All.FirstOrDefault(c => string.Equals(c, value?.Trim(), StringComparison.OrdinalIgnoreCase));
+    public static string? Match(string? value, IEnumerable<string> all) =>
+        all.FirstOrDefault(c => string.Equals(c, value?.Trim(), StringComparison.OrdinalIgnoreCase));
 }
 
 // What the UI sends when adding a new item.
 public record CreateFoodItemRequest(string? Name, int? Quantity, string? Category, DateOnly? ExpiryDate)
 {
-    public Dictionary<string, string[]> Validate()
+    public Dictionary<string, string[]> Validate(IReadOnlyCollection<string> categories)
     {
         var errors = new Dictionary<string, string[]>();
         if (string.IsNullOrWhiteSpace(Name))
@@ -40,8 +48,8 @@ public record CreateFoodItemRequest(string? Name, int? Quantity, string? Categor
             errors["quantity"] = ["Quantity must be between 1 and 999."];
         if (string.IsNullOrWhiteSpace(Category))
             errors["category"] = ["Category is required."];
-        else if (Categories.Match(Category) is null)
-            errors["category"] = [$"Category must be one of: {string.Join(", ", Categories.All)}."];
+        else if (Categories.Match(Category, categories) is null)
+            errors["category"] = [$"Category must be one of: {string.Join(", ", categories)}."];
         return errors;
     }
 }

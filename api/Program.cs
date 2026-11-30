@@ -1,4 +1,6 @@
 using System.Security.Claims;
+using Azure.Identity;
+using Azure.Security.KeyVault.Secrets;
 using FridgeApi.Data;
 using FridgeApi.Models;
 using Microsoft.AspNetCore.Authentication;
@@ -7,10 +9,25 @@ using Microsoft.EntityFrameworkCore;
 
 var builder = WebApplication.CreateBuilder(args);
 
-// Database: SQLite file, path comes from appsettings.json (ConnectionStrings:Fridge).
+// The database connection string is kept in Azure Key Vault (only this one secret is read).
+// Locally this signs in with your `az login`; when hosted in Azure it uses the app's managed identity.
+var keyVaultUri = builder.Configuration["KeyVault:Uri"];
+if (!string.IsNullOrWhiteSpace(keyVaultUri))
+{
+    var credential = new DefaultAzureCredential(new DefaultAzureCredentialOptions
+    {
+        ExcludeManagedIdentityCredential = builder.Environment.IsDevelopment()
+    });
+    var secretName = builder.Configuration["KeyVault:ConnectionStringSecret"] ?? "Fridge";
+    var secret = new SecretClient(new Uri(keyVaultUri), credential).GetSecret(secretName).Value;
+    builder.Configuration["ConnectionStrings:Fridge"] = FridgeKeyVaultSecrets.ToSqlClientConnectionString(secret.Value);
+}
+
+// Database: Azure SQL. ConnectionStrings:Fridge comes from Key Vault (above); it is never stored in the project files.
 var connectionString = builder.Configuration.GetConnectionString("Fridge")
-    ?? "Data Source=fridge.db";
-builder.Services.AddDbContext<FridgeDbContext>(options => options.UseSqlite(connectionString));
+    ?? throw new InvalidOperationException(
+        "Connection string 'Fridge' is missing. Check that KeyVault:Uri is set and that you are logged in with 'az login'.");
+builder.Services.AddDbContext<FridgeDbContext>(options => options.UseSqlServer(connectionString));
 
 // Login: after a successful login the browser gets a secure cookie that it sends with every request.
 builder.Services.AddAuthentication(CookieAuthenticationDefaults.AuthenticationScheme)
@@ -37,16 +54,27 @@ builder.Services.AddAuthorization();
 
 var app = builder.Build();
 
-// Create the database and tables on first run.
+// Create any missing Fridge tables and categories by running the SQL scripts in api/Database.
 using (var scope = app.Services.CreateScope())
 {
-    scope.ServiceProvider.GetRequiredService<FridgeDbContext>().Database.EnsureCreated();
+    DatabaseSetup.Run(scope.ServiceProvider.GetRequiredService<FridgeDbContext>(), app.Logger);
 }
+
+// When hosted, the built React UI is in wwwroot; serve it from the same address as the API.
+app.UseDefaultFiles();
+app.UseStaticFiles();
 
 app.UseAuthentication();
 app.UseAuthorization();
 
 static DateOnly Today() => DateOnly.FromDateTime(DateTime.Today);
+
+// Id of the logged-in user (from the login cookie).
+static int CurrentUserId(ClaimsPrincipal user) => int.Parse(user.FindFirstValue(ClaimTypes.NameIdentifier)!);
+
+// Category names from the categories table, in their original order.
+static Task<List<string>> CategoryNamesAsync(FridgeDbContext db) =>
+    db.Categories.AsNoTracking().OrderBy(c => c.Id).Select(c => c.Name).ToListAsync();
 
 static Task SignInAsync(HttpContext http, User user)
 {
@@ -119,26 +147,28 @@ auth.MapGet("/me", (ClaimsPrincipal user) =>
     .RequireAuthorization();
 
 // GET /api/categories: the list of categories the user can pick from.
-app.MapGet("/api/categories", () => Categories.All).RequireAuthorization();
+app.MapGet("/api/categories", (FridgeDbContext db) => CategoryNamesAsync(db)).RequireAuthorization();
 
 // Everything under /api/items needs a logged-in user.
 var items = app.MapGroup("/api/items").RequireAuthorization();
 
-// GET /api/items: all items, the ones that expire first at the top.
-items.MapGet("/", async (FridgeDbContext db) =>
+// GET /api/items: the logged-in user's items, the ones that expire first at the top.
+items.MapGet("/", async (FridgeDbContext db, ClaimsPrincipal user) =>
 {
     var today = Today();
-    var all = await db.FoodItems.AsNoTracking().ToListAsync();
+    var userId = CurrentUserId(user);
+    var all = await db.FoodItems.AsNoTracking().Where(i => i.UserId == userId).ToListAsync();
     return all
         .OrderBy(i => i.ExpiryDate)
         .ThenBy(i => i.Name)
         .Select(i => FoodItemResponse.From(i, today));
 });
 
-// POST /api/items: add a new item.
-items.MapPost("/", async (CreateFoodItemRequest request, FridgeDbContext db) =>
+// POST /api/items: add a new item for the logged-in user.
+items.MapPost("/", async (CreateFoodItemRequest request, FridgeDbContext db, ClaimsPrincipal user) =>
 {
-    var errors = request.Validate();
+    var categories = await CategoryNamesAsync(db);
+    var errors = request.Validate(categories);
     if (errors.Count > 0)
         return Results.ValidationProblem(errors);
 
@@ -147,19 +177,22 @@ items.MapPost("/", async (CreateFoodItemRequest request, FridgeDbContext db) =>
     {
         Name = request.Name!.Trim(),
         Quantity = request.Quantity ?? 1,
-        Category = Categories.Match(request.Category)!,
+        Category = Categories.Match(request.Category, categories)!,
         ExpiryDate = request.ExpiryDate!.Value,
-        AddedOn = today
+        AddedOn = today,
+        UserId = CurrentUserId(user)
     };
     db.FoodItems.Add(item);
     await db.SaveChangesAsync();
     return Results.Created($"/api/items/{item.Id}", FoodItemResponse.From(item, today));
 });
 
-// DELETE /api/items/{id}: remove an item (used up or thrown away).
-items.MapDelete("/{id:int}", async (int id, FridgeDbContext db) =>
+// DELETE /api/items/{id}: remove one of the logged-in user's items (used up or thrown away).
+items.MapDelete("/{id:int}", async (int id, FridgeDbContext db, ClaimsPrincipal user) =>
 {
-    var item = await db.FoodItems.FindAsync(id);
+    var userId = CurrentUserId(user);
+    // Another user's item gets the same 404 as a missing one, so nobody can probe other users' items.
+    var item = await db.FoodItems.FirstOrDefaultAsync(i => i.Id == id && i.UserId == userId);
     if (item is null)
         return Results.NotFound();
 
@@ -167,5 +200,8 @@ items.MapDelete("/{id:int}", async (int id, FridgeDbContext db) =>
     await db.SaveChangesAsync();
     return Results.NoContent();
 });
+
+// Any other non-API address gets the UI's index.html.
+app.MapFallbackToFile("index.html");
 
 app.Run();
